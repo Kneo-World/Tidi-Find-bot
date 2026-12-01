@@ -66,7 +66,7 @@ app = Flask(__name__)
 
 search_session = requests.Session()
 search_session.headers.update({
-    "User-Agent": "HunterPRO-Scanner/9.2 (+https://github.com)",
+    "User-Agent": "HunterPRO-Scanner/9.3 (+https://github.com)",
     "Accept": "application/json",
 })
 
@@ -145,64 +145,64 @@ DISCORD_WEBHOOK_RE = re.compile(
     r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"
 )
 
-# Позитивные запросы (GitHub Code Search обязательно требует хотя бы одно реальное слово/термин + квалификатор)
+# Запросы нацелены на файлы, где реально хардкодят токены (конфиги, .env, прямые URL)
 ALL_DORKS = [
     '"api.telegram.org/bot" language:Python',
     '"api.telegram.org/bot" language:JavaScript',
-    '"BOT_TOKEN" filename:.env',
-    '"TELEGRAM_BOT_TOKEN" filename:.env',
-    '"BOT_TOKEN" filename:config.py',
-    '"BOT_TOKEN" filename:settings.py',
-    '"BOT_TOKEN" filename:config.json',
-    '"telebot.TeleBot" language:Python',
-    '"aiogram" "BOT_TOKEN" language:Python',
-    '"python-telegram-bot" "TOKEN" language:Python',
-    '"discord.com/api/webhooks" language:Python',
-    '"discord.com/api/webhooks" language:JavaScript',
+    '"api.telegram.org/bot" language:PHP',
+    '":AA" filename:.env',
+    '":AA" filename:config.py',
+    '":AA" filename:settings.py',
+    '":AA" filename:config.json',
+    '":AA" filename:bot.py',
+    '":AA" filename:main.py',
+    '"discord.com/api/webhooks/" language:Python',
+    '"discord.com/api/webhooks/" language:JavaScript',
+    '"discord.com/api/webhooks/" filename:.env',
+    '"discord.com/api/webhooks/" filename:config.json',
     '"DISCORD_TOKEN" filename:.env',
     '"DISCORD_BOT_TOKEN" filename:.env',
-    '"discord.Client" "token" language:JavaScript',
 ]
 
 TG_DORKS = [
     '"api.telegram.org/bot" language:Python',
     '"api.telegram.org/bot" language:JavaScript',
     '"api.telegram.org/bot" language:PHP',
-    '"BOT_TOKEN" filename:.env',
-    '"TELEGRAM_BOT_TOKEN" filename:.env',
-    '"TG_TOKEN" filename:.env',
-    '"BOT_TOKEN" filename:config.py',
-    '"BOT_TOKEN" filename:settings.py',
-    '"BOT_TOKEN" filename:config.json',
-    '"telebot.TeleBot" language:Python',
-    '"Bot(token=" language:Python',
-    '"ApplicationBuilder().token" language:Python',
+    '":AA" filename:.env',
+    '":AA" filename:config.py',
+    '":AA" filename:settings.py',
+    '":AA" filename:config.json',
+    '":AA" filename:bot.py',
+    '":AA" filename:main.py',
+    '":AA" filename:index.js',
+    '"BOT_TOKEN" ":AA" language:Python',
+    '"TeleBot(" ":AA" language:Python',
 ]
 
 DC_DORKS = [
-    '"discord.com/api/webhooks" language:Python',
-    '"discord.com/api/webhooks" language:JavaScript',
-    '"discord.com/api/webhooks" filename:.env',
-    '"discord.com/api/webhooks" filename:config.json',
+    '"discord.com/api/webhooks/" language:Python',
+    '"discord.com/api/webhooks/" language:JavaScript',
+    '"discord.com/api/webhooks/" filename:.env',
+    '"discord.com/api/webhooks/" filename:config.json',
+    '"discord.com/api/webhooks/" filename:config.py',
     '"DISCORD_TOKEN" filename:.env',
     '"DISCORD_BOT_TOKEN" filename:.env',
     '"DISCORD_TOKEN" filename:config.py',
     '"DISCORD_TOKEN" filename:config.json',
     '"client.login(" language:JavaScript',
-    '"bot.run(" "discord" language:Python',
 ]
 
 CONFIG_DORKS = [
+    '":AA" filename:.env',
     '"BOT_TOKEN" filename:.env',
     '"TELEGRAM_BOT_TOKEN" filename:.env',
     '"DISCORD_TOKEN" filename:.env',
-    '"WEBHOOK_URL" filename:.env',
+    '"discord.com/api/webhooks/" filename:.env',
+    '":AA" filename:config.py',
     '"BOT_TOKEN" filename:config.py',
-    '"TELEGRAM_TOKEN" filename:config.py',
-    '"BOT_TOKEN" filename:settings.py',
-    '"BOT_TOKEN" filename:config.json',
-    '"DISCORD_TOKEN" filename:config.json',
-    '"discord.com/api/webhooks" filename:config.json',
+    '":AA" filename:settings.py',
+    '":AA" filename:config.json',
+    '"discord.com/api/webhooks/" filename:config.json',
 ]
 
 NOISE_FILTERS = (
@@ -278,6 +278,9 @@ search_state: Dict[str, Any] = {
     "phrase": "Готов к работе",
     "_last_manual_token": None,
     "_dork_cursor": 0,
+    "_ui_msg_id": None,
+    "_ui_edit_failures": 0,
+    "_last_ui_rendered_text": "",
 }
 
 awaiting_manual_check: Dict[int, float] = {}
@@ -383,7 +386,7 @@ def reset_critical_alert(alert_key: str) -> None:
 
 
 # =====================================================================
-# 5. GOOGLE SHEETS (ИСПРАВЛЕННОЕ ПОДКЛЮЧЕНИЕ, АВТО-РЕКОННЕКТ И ДИАГНОСТИКА)
+# 5. GOOGLE SHEETS (ПОДКЛЮЧЕНИЕ, АВТО-РЕКОННЕКТ И ДИАГНОСТИКА)
 # =====================================================================
 def _extract_spreadsheet_id(raw_value: str) -> str:
     val = (raw_value or "").strip()
@@ -402,7 +405,6 @@ def _parse_google_credentials() -> Dict[str, Any]:
 
     cleaned = raw_source.strip().strip('"').strip("'")
 
-    # 1. Пробуем сначала как прямой JSON (часто в GOOGLE_CREDS_B64 кладут обычный JSON)
     if cleaned.startswith("{"):
         try:
             data = json.loads(cleaned)
@@ -413,7 +415,6 @@ def _parse_google_credentials() -> Dict[str, Any]:
         except Exception:
             pass
 
-    # 2. Декодируем Base64 (удаляя переносы строк и восстанавливая padding)
     b64_clean = re.sub(r"\s+", "", cleaned)
     missing_padding = len(b64_clean) % 4
     if missing_padding:
@@ -444,8 +445,6 @@ def get_google_worksheet(force_reconnect: bool = False):
         if _cached_worksheet is not None and not force_reconnect:
             return _cached_worksheet
 
-        # Если недавно была ошибка (меньше 20 секунд назад), не долбим API каждую секунду,
-        # но разрешаем повторную попытку вместо вечной блокировки!
         now_ts = time.time()
         if not force_reconnect and _sheets_last_error and (now_ts - _sheets_last_attempt_ts) < 20.0:
             return None
@@ -692,7 +691,7 @@ def _direct_get_json(
     timeout: Tuple[float, float] = TARGET_TIMEOUT,
 ) -> Tuple[int, Optional[Dict[str, Any]], Optional[str]]:
     req_headers = {
-        "User-Agent": "HunterPRO-Verifier/9.2",
+        "User-Agent": "HunterPRO-Verifier/9.3",
         "Accept": "application/json",
         "Connection": "close",
     }
@@ -946,7 +945,7 @@ def manual_check_target(raw_input: str) -> Tuple[str, Optional[Dict[str, Any]]]:
 
 
 # =====================================================================
-# 8. ПОИСК ПО GITHUB И GITLAB (ИСПРАВЛЕННЫЙ CODE SEARCH + ЧТЕНИЕ ФАЙЛОВ)
+# 8. ПОИСК ПО GITHUB И GITLAB (CODE SEARCH + ДОЧИТКА ФАЙЛОВ)
 # =====================================================================
 def _sleep_respecting_stop(seconds: float) -> None:
     trace(f"Сон {seconds:.1f}с (с проверкой stop_requested)")
@@ -978,6 +977,7 @@ def extract_findings_from_text(
     html_url: str,
     seen_tokens: Set[str],
     hunt_mode: str = "all",
+    stats_out: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, str]]:
     if not text:
         return []
@@ -998,7 +998,13 @@ def extract_findings_from_text(
             candidate = match.strip()
             if not candidate:
                 continue
-            if candidate in seen_tokens or candidate in seen_in_batch:
+            if stats_out is not None:
+                stats_out["matched_raw"] = stats_out.get("matched_raw", 0) + 1
+            if candidate in seen_tokens:
+                if stats_out is not None:
+                    stats_out["skipped_seen"] = stats_out.get("skipped_seen", 0) + 1
+                continue
+            if candidate in seen_in_batch:
                 continue
             seen_in_batch.add(candidate)
             found.append({
@@ -1030,7 +1036,6 @@ def _build_search_query(hunt_mode: str) -> str:
 
 
 def _fetch_github_raw_file(item: Dict[str, Any], headers: Dict[str, str]) -> str:
-    """Если text_matches пустой или обрезан, подгружаем содержимое найденного файла."""
     api_url = item.get("url")
     if not api_url:
         return ""
@@ -1145,6 +1150,8 @@ def search_github_dynamic() -> Tuple[List[Dict[str, str]], int]:
 
         skipped_repos = 0
         raw_reads = 0
+        parse_stats = {"matched_raw": 0, "skipped_seen": 0}
+
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -1167,16 +1174,25 @@ def search_github_dynamic() -> Tuple[List[Dict[str, str]], int]:
 
             combined = "\n".join(fragments)
             extracted = extract_findings_from_text(
-                combined, repo_name, html_url, seen_tokens, hunt_mode=hunt_mode
+                combined,
+                repo_name,
+                html_url,
+                seen_tokens,
+                hunt_mode=hunt_mode,
+                stats_out=parse_stats,
             )
 
-            # Если во фрагменте ключ обрезался или не попал, дочитываем сам файл (до 4 файлов за цикл)
-            if not extracted and raw_reads < 4:
+            if not extracted and raw_reads < 6:
                 raw_reads += 1
                 full_text = _fetch_github_raw_file(item, headers)
                 if full_text:
                     extracted = extract_findings_from_text(
-                        full_text, repo_name, html_url, seen_tokens, hunt_mode=hunt_mode
+                        full_text,
+                        repo_name,
+                        html_url,
+                        seen_tokens,
+                        hunt_mode=hunt_mode,
+                        stats_out=parse_stats,
                     )
 
             for item_found in extracted:
@@ -1185,7 +1201,8 @@ def search_github_dynamic() -> Tuple[List[Dict[str, str]], int]:
                 findings.append(item_found)
 
         add_log(
-            f"📦 GitHub файлов: {len(items)}, новых ключей: {len(findings)} (шумных: {skipped_repos})"
+            f"📦 GitHub файлов: {len(items)} | совп.: {parse_stats['matched_raw']} "
+            f"(повтор: {parse_stats['skipped_seen']}, новых: {len(findings)})"
         )
 
         extra_sleep = 0.0
@@ -1681,7 +1698,7 @@ def send_welcome(message: types.Message):
     cur_hunt = HUNT_MODES.get(snap["hunt_mode"], snap["hunt_mode"])
 
     welcome_text = (
-        "👋 <b>Пульт Hunter PRO v9.2</b>\n"
+        "👋 <b>Пульт Hunter PRO v9.3</b>\n"
         "Сканер токенов и вебхуков с рабочим Google Sheets, досье, режимами охоты и экспортом.\n\n"
         f"☁️ Google Таблица: <code>{html.escape(sheets_status)}</code>\n"
         f"🎯 Охота: <code>{html.escape(cur_hunt)}</code>\n"
@@ -2399,8 +2416,11 @@ def cb_force_update(call: types.CallbackQuery):
         return
 
     bot.answer_callback_query(call.id, "Обновлено")
-    if call.message:
-        update_progress_message(call.message.chat.id, call.message.message_id)
+    if call.message and chat_id:
+        with state_lock:
+            search_state["_ui_msg_id"] = call.message.message_id
+            search_state["_last_ui_rendered_text"] = ""
+        update_progress_message(chat_id, call.message.message_id)
 
 
 @bot.message_handler(
@@ -2441,9 +2461,23 @@ def start_search_command(message: types.Message):
     if not is_admin(message.chat.id, user_id):
         return
 
+    msg = bot.send_message(
+        message.chat.id,
+        "⏳ <b>Инициализация сканера...</b>",
+        parse_mode="HTML",
+    )
+
     with state_lock:
         if search_state["is_searching"]:
-            bot.send_message(message.chat.id, "⚠️ Поиск уже запущен!")
+            bot.edit_message_text(
+                chat_id=message.chat.id,
+                message_id=msg.message_id,
+                text="⚠️ Поиск уже запущен! Карточка статуса перепривязана к этому сообщению.",
+                parse_mode="HTML",
+            )
+            search_state["_ui_msg_id"] = msg.message_id
+            search_state["_ui_edit_failures"] = 0
+            search_state["_last_ui_rendered_text"] = ""
             return
 
         search_state.update({
@@ -2462,19 +2496,17 @@ def start_search_command(message: types.Message):
             "status_text": "Запуск...",
             "logs": [],
             "phrase": "Инициализация сканера...",
+            "_ui_msg_id": msg.message_id,
+            "_ui_edit_failures": 0,
+            "_last_ui_rendered_text": "",
         })
 
     add_log("🚀 Старт поисковой сессии")
-    trace(f"Запуск поиска в chat_id={message.chat.id}")
+    trace(f"Запуск поиска в chat_id={message.chat.id}, msg_id={msg.message_id}")
 
     if _extract_spreadsheet_id(SPREADSHEET_ID) and (GOOGLE_CREDS_B64 or GOOGLE_CREDS_JSON_RAW):
         threading.Thread(target=get_google_worksheet, name="SheetsInit", daemon=True).start()
 
-    msg = bot.send_message(
-        message.chat.id,
-        "⏳ <b>Инициализация сканера...</b>",
-        parse_mode="HTML",
-    )
     threading.Thread(
         target=live_ui_updater,
         args=(message.chat.id, msg.message_id),
@@ -2495,18 +2527,19 @@ def live_ui_updater(chat_id: int, msg_id: int) -> None:
     while True:
         with state_lock:
             active = search_state["is_searching"] and not search_state["stop_requested"]
+            current_msg_id = search_state.get("_ui_msg_id") or msg_id
             if active:
                 search_state["phrase"] = random.choice(HACKER_PHRASES)
         if not active:
             break
 
-        update_progress_message(chat_id, msg_id, spinner_idx)
+        update_progress_message(chat_id, current_msg_id, spinner_idx)
         spinner_idx += 1
         if first_tick:
             first_tick = False
             _sleep_respecting_stop(1.5)
         else:
-            _sleep_respecting_stop(4.5)
+            _sleep_respecting_stop(5.0)
 
 
 def update_progress_message(chat_id: int, msg_id: int, spinner_idx: int = 0) -> None:
@@ -2515,7 +2548,7 @@ def update_progress_message(chat_id: int, msg_id: int, spinner_idx: int = 0) -> 
 
     logs_raw = "\n".join(snap["logs"]) if snap["logs"] else "> Ожидание событий..."
     safe_logs = html.escape(logs_raw)
-    safe_query = html.escape(str(snap["current_query"]))
+    safe_query = html.escape(str(snap["current_query"]))[:220]
     safe_phrase = html.escape(str(snap["phrase"]))
     safe_status = html.escape(str(snap["status_text"]))
     safe_filter = html.escape(FILTER_MODES.get(snap["filter_mode"], snap["filter_mode"]))
@@ -2537,16 +2570,50 @@ def update_progress_message(chat_id: int, msg_id: int, spinner_idx: int = 0) -> 
         f"⚙️ <i>{safe_phrase}</i>"
     )
 
+    with state_lock:
+        target_msg_id = search_state.get("_ui_msg_id") or msg_id
+        if text == search_state.get("_last_ui_rendered_text"):
+            return
+
     try:
         bot.edit_message_text(
             chat_id=chat_id,
-            message_id=msg_id,
+            message_id=target_msg_id,
             text=text,
             parse_mode="HTML",
             reply_markup=get_progress_buttons(),
         )
+        with state_lock:
+            search_state["_last_ui_rendered_text"] = text
+            search_state["_ui_edit_failures"] = 0
     except Exception as e:
-        trace(f"edit_message_text skip: {str(e)[:40]}")
+        err_full = str(e)
+        if "message is not modified" in err_full.lower():
+            with state_lock:
+                search_state["_last_ui_rendered_text"] = text
+            return
+
+        trace(f"edit_message_text error: {err_full[:160]}")
+        with state_lock:
+            fails = search_state.get("_ui_edit_failures", 0) + 1
+            search_state["_ui_edit_failures"] = fails
+
+        # Если сообщение не редактируется 3 раза подряд (удалено, устарело или сбой), переотправляем новое
+        if fails >= 3:
+            try:
+                new_msg = bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=get_progress_buttons(),
+                )
+                with state_lock:
+                    search_state["_ui_msg_id"] = new_msg.message_id
+                    search_state["_ui_edit_failures"] = 0
+                    search_state["_last_ui_rendered_text"] = text
+                trace(f"Карточка статуса пересоздана: new_msg_id={new_msg.message_id}")
+            except Exception as send_e:
+                trace(f"Не удалось пересоздать карточку статуса: {str(send_e)[:120]}")
 
 
 def _matches_session_filter(f_type: str, is_scam: bool, filter_mode: str) -> bool:
@@ -2721,9 +2788,10 @@ def run_search_task(chat_id: int, msg_id: int) -> None:
                             or search_state["found_live_current"] >= search_state["limit_live"]
                         ):
                             break
+                        cur_ui_msg_id = search_state.get("_ui_msg_id") or msg_id
                     set_status(f"Проверка {idx}/{total_cands}...")
                     process_single_finding(item, chat_id)
-                    update_progress_message(chat_id, msg_id)
+                    update_progress_message(chat_id, cur_ui_msg_id)
 
                 trace(f"=== Конец цикла #{cycle_num} ===")
 
@@ -2736,6 +2804,7 @@ def run_search_task(chat_id: int, msg_id: int) -> None:
         trace("SearchLoop завершает работу, формирую сводный отчёт")
         with state_lock:
             search_state["is_searching"] = False
+            final_msg_id = search_state.get("_ui_msg_id") or msg_id
             if search_state["start_time"] is None:
                 search_state["start_time"] = time.time()
 
@@ -2745,7 +2814,7 @@ def run_search_task(chat_id: int, msg_id: int) -> None:
         try:
             bot.edit_message_text(
                 chat_id=chat_id,
-                message_id=msg_id,
+                message_id=final_msg_id,
                 text=summary_text,
                 parse_mode="HTML",
                 reply_markup=None,
@@ -2805,7 +2874,7 @@ if __name__ == "__main__":
         faulthandler.enable(all_threads=True)
     except Exception:
         pass
-    trace(f"Старт приложения Hunter PRO v9.2 (PID={os.getpid()})")
+    trace(f"Старт приложения Hunter PRO v9.3 (PID={os.getpid()})")
     if _extract_spreadsheet_id(SPREADSHEET_ID) and (GOOGLE_CREDS_B64 or GOOGLE_CREDS_JSON_RAW):
         threading.Thread(target=get_google_worksheet, name="SheetsStartup", daemon=True).start()
 
